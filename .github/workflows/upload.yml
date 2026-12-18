@@ -49,7 +49,7 @@ concurrency:
 jobs:
   upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 28
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,10 +59,18 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-tg-arch-v1
+
       - name: Install FFmpeg and Python dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
           pip install --quiet telethon requests cryptg
 
       - name: Run Archive.org Uploader
@@ -84,22 +92,24 @@ jobs:
           STATUS_MESSAGE_ID: ${{ github.event.inputs.status_message_id }}
         run: python uploader.py
 
-      - name: Unlock queue if job timed out or was cancelled
-        if: cancelled()
+      - name: Unlock queue and cool down if job crashed, timed out, or was cancelled
+        if: always()
         env:
           CALLBACK_URL: ${{ github.event.inputs.callback_url }}
           QUEUE_ID: ${{ github.event.inputs.queue_id }}
           CALLBACK_SECRET: ${{ secrets.CALLBACK_SECRET }}
         run: |
-          if [ -n "$CALLBACK_URL" ]; then
+          if [ ! -f /tmp/callback_sent ] && [ -n "$CALLBACK_URL" ]; then
+            echo "Cooling down 18s before retrying same episode..."
+            sleep 18
             if [ -n "$CALLBACK_SECRET" ]; then
               curl -s -X POST "$CALLBACK_URL" \
                 -H "Content-Type: application/json" \
                 -H "X-Telegram-Bot-Api-Secret-Token: $CALLBACK_SECRET" \
-                -d "{\"action\":\"archive_done\",\"queue_id\":\"$QUEUE_ID\",\"status\":\"failed\"}" || true
+                -d "{\"action\":\"archive_done\",\"queue_id\":\"$QUEUE_ID\",\"status\":\"failed\",\"permanent\":false,\"error\":\"Runner crashed, timed out, or was cancelled\"}" || true
             else
               curl -s -X POST "$CALLBACK_URL" \
                 -H "Content-Type: application/json" \
-                -d "{\"action\":\"archive_done\",\"queue_id\":\"$QUEUE_ID\",\"status\":\"failed\"}" || true
+                -d "{\"action\":\"archive_done\",\"queue_id\":\"$QUEUE_ID\",\"status\":\"failed\",\"permanent\":false,\"error\":\"Runner crashed, timed out, or was cancelled\"}" || true
             fi
           fi
