@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import random
 import string
@@ -43,8 +44,10 @@ NEW_VAULT_PREFIX = "arc-bin-"
 MAX_EPISODES_PER_ITEM = 350
 MAX_GB_PER_ITEM = 100
 
-MAX_UNTOUCHED_MP4_MB = 300    # H.264/AAC <= 300 MB is remuxed with -c copy (instant, no re-encode)
-TARGET_COMPRESSED_MB = 265    # Larger or non-H.264/AAC files -> ultrafast 720p MP4 (~265 MB)
+# Video compatibility & size policy (matches the parallel version)
+MAX_UNTOUCHED_MP4_MB = 500      # <= 500 MB + MP4 + H.264/yuv420p + stereo AAC -> direct upload (0s FFmpeg)
+TARGET_MIN_COMPRESSED_MB = 280  # Normal ~45-min episodes -> ~280 MB crisp 720p MP4
+TARGET_MAX_COMPRESSED_MB = 460  # Long movies -> capped under 500 MB
 
 # Fast node hunting thresholds + early cutoff so uploads don't throw away big progress
 MIN_SUPER_SPEED_MBPS = 4.0    # Tries 1-6: hunts aggressively for 4.0–25+ MB/s nodes
@@ -149,7 +152,11 @@ class ProgressFileReader:
             pct = min(100, int((self._read_bytes / max(self._size, 1)) * 100))
 
             win_elapsed = now - self._win_start
-            live_speed = (self._win_bytes / (1024 * 1024)) / max(win_elapsed, 0.05) if win_elapsed >= 1.5 else (mb_done / elapsed)
+            live_speed = (
+                (self._win_bytes / (1024 * 1024)) / max(win_elapsed, 0.05)
+                if win_elapsed >= 1.5
+                else (mb_done / elapsed)
+            )
             self._cb(pct, mb_done, mb_total, live_speed)
 
             if elapsed >= 5.0 and win_elapsed >= 6.0:
@@ -225,77 +232,241 @@ def build_remote_name(display_title):
     return f"{file_series}_Ep{ep_num}.mp4" if ep_num else f"{file_series}.mp4"
 
 
-def probe_video(filepath):
-    proc = subprocess.run(
-        ["ffmpeg", "-i", filepath],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
+def mp4_has_faststart(filepath):
+    try:
+        file_size = os.path.getsize(filepath)
+        with open(filepath, "rb") as f:
+            pos = 0
+            while pos + 8 <= file_size:
+                f.seek(pos)
+                header = f.read(16)
+                if len(header) < 8:
+                    return False
+                box_size = int.from_bytes(header[0:4], "big")
+                box_type = header[4:8]
+                if box_size == 1:
+                    if len(header) < 16:
+                        return False
+                    box_size = int.from_bytes(header[8:16], "big")
+                elif box_size == 0:
+                    box_size = file_size - pos
+                if box_size < 8:
+                    return False
+                if box_type == b"moov":
+                    return True
+                if box_type == b"mdat":
+                    return False
+                pos += box_size
+    except Exception:
+        return False
+    return False
+
+
+def probe_video_info(filepath, orig_filename="", mime_type=""):
+    info = {
+        "duration": 0.0,
+        "is_mp4_container": False,
+        "video_ok": False,
+        "audio_ok": False,
+        "has_audio": False,
+        "audio_bps": 0,
+        "has_video": False,
+    }
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v", "error",
+                "-print_format", "json",
+                "-show_format",
+                "-show_streams",
+                filepath,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=30,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return info
+        data = json.loads(proc.stdout)
+    except Exception:
+        return info
+
+    fmt = data.get("format") or {}
+    format_name = str(fmt.get("format_name", "")).lower()
+    ext = os.path.splitext(orig_filename or "")[1].lower()
+    mime = (mime_type or "").lower()
+
+    non_mp4_exts = (".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".wmv", ".m4v", ".3gp", ".ogv")
+    non_mp4_formats = ("matroska", "avi", "webm", "mpegts", "flv", "asf")
+    info["is_mp4_container"] = (
+        "mp4" in format_name
+        and ext not in non_mp4_exts
+        and not any(f in format_name for f in non_mp4_formats)
+        and (mime in ("", "video/mp4", "application/octet-stream"))
     )
-    info = proc.stderr
-    duration = 0.0
-    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", info)
-    if m:
-        duration = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
 
-    has_h264 = bool(re.search(r"Video:\s*h264", info, re.I))
-    has_aac = bool(re.search(r"Audio:\s*aac", info, re.I)) or ("Audio:" not in info)
-    return duration, (has_h264 and has_aac)
+    try:
+        info["duration"] = float(fmt.get("duration") or 0.0)
+    except (ValueError, TypeError):
+        info["duration"] = 0.0
+
+    video_stream = None
+    audio_stream = None
+    for s in data.get("streams") or []:
+        ctype = str(s.get("codec_type", "")).lower()
+        disp = s.get("disposition") or {}
+        if ctype == "video" and not int(disp.get("attached_pic", 0) or 0) and video_stream is None:
+            video_stream = s
+        elif ctype == "audio" and audio_stream is None:
+            audio_stream = s
+
+    if video_stream:
+        info["has_video"] = True
+        v_codec = str(video_stream.get("codec_name", "")).lower()
+        pix_fmt = str(video_stream.get("pix_fmt", "")).lower()
+        info["video_ok"] = (v_codec == "h264" and pix_fmt in ("yuv420p", "yuvj420p"))
+        if info["duration"] <= 0:
+            try:
+                info["duration"] = float(video_stream.get("duration") or 0.0)
+            except (ValueError, TypeError):
+                pass
+
+    if audio_stream:
+        info["has_audio"] = True
+        a_codec = str(audio_stream.get("codec_name", "")).lower()
+        channels = int(audio_stream.get("channels", 2) or 2)
+        try:
+            audio_bps = int(audio_stream.get("bit_rate") or 0)
+        except (ValueError, TypeError):
+            audio_bps = 0
+        info["audio_bps"] = audio_bps
+        info["audio_ok"] = (a_codec == "aac" and channels <= 2)
+    else:
+        info["audio_ok"] = True
+
+    return info
 
 
-def prepare_web_mp4(input_path, output_path, orig_filename="", reporter=None, keep_direct=False):
-    if keep_direct and os.path.exists(input_path):
+def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", reporter=None):
+    max_bytes = MAX_UNTOUCHED_MP4_MB * 1024 * 1024
+    input_bytes = os.path.getsize(input_path)
+    info = probe_video_info(input_path, orig_filename=orig_filename, mime_type=mime_type)
+
+    # 1. Ready MP4 <= 500 MB -> upload directly (0s FFmpeg)
+    if (
+        input_bytes <= max_bytes
+        and info["is_mp4_container"]
+        and info["video_ok"]
+        and info["audio_ok"]
+        and mp4_has_faststart(input_path)
+    ):
         if reporter:
-            reporter.update("⚡ Using original file directly (no rename/re-encode)...", force=True)
+            reporter.update("⚡ Direct upload (MP4 ≤ 500MB)", force=True)
         return input_path
 
-    max_bytes = MAX_UNTOUCHED_MP4_MB * 1024 * 1024
-    target_bytes = TARGET_COMPRESSED_MB * 1024 * 1024
-    input_bytes = os.path.getsize(input_path)
-    duration, is_h264_aac = probe_video(input_path)
-
-    # Fast remux for ANY container (MP4, MKV, TS, MOV, etc.) that already uses H.264 + AAC
-    if is_h264_aac and input_bytes <= max_bytes:
+    # 2. <= 500 MB with H.264/yuv420p + stereo AAC -> instant remux (no video re-encode)
+    if input_bytes <= max_bytes and info["video_ok"] and info["audio_ok"]:
         if reporter:
-            reporter.update("⚡ Fast remuxing to web MP4 (no re-encode needed)...", force=True)
+            reporter.update("⚡ Fast remuxing to web MP4 (no re-encode)...", force=True)
         res = subprocess.run(
             [
-                "ffmpeg", "-y", "-i", input_path,
+                "ffmpeg", "-y", "-v", "error", "-i", input_path,
                 "-map", "0:v:0", "-map", "0:a:0?",
                 "-c", "copy", "-movflags", "+faststart",
                 output_path,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=180,
         )
         if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            if os.path.abspath(input_path) != os.path.abspath(output_path):
+                try:
+                    os.remove(input_path)
+                except OSError:
+                    pass
             return output_path
 
-    safe_duration = max(duration, 10.0)
-    total_kbps = int((target_bytes * 8) / safe_duration / 1000)
-    audio_kbps = 96
-    video_kbps = max(400, min(total_kbps - audio_kbps, 1600))
+    # 3. <= 500 MB with H.264/yuv420p + non-AAC/surround audio -> copy video, convert audio only
+    if input_bytes <= max_bytes and info["video_ok"] and not info["audio_ok"]:
+        if reporter:
+            reporter.update("⚡ Audio -> AAC (video copy)...", force=True)
+        res = subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", input_path,
+                "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", "copy",
+                "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                "-movflags", "+faststart",
+                output_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=240,
+        )
+        if res.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            if os.path.abspath(input_path) != os.path.abspath(output_path):
+                try:
+                    os.remove(input_path)
+                except OSError:
+                    pass
+            return output_path
 
+    # 4. > 500 MB or non-H.264 / incompatible format -> full 720p MP4 conversion
+    safe_duration = max(info.get("duration", 0.0) or 0.0, 10.0)
+    target_mb = min(
+        TARGET_MAX_COMPRESSED_MB,
+        max(TARGET_MIN_COMPRESSED_MB, int((safe_duration / 60.0) * 6.0)),
+    )
+    target_bytes = target_mb * 1024 * 1024
+    copy_audio = info.get("audio_ok", False) and info.get("has_audio", False) and info.get("audio_bps", 0) <= 192000
+    audio_kbps = 96 if info.get("has_audio", True) else 0
+    total_kbps = int((target_bytes * 8) / safe_duration / 1000)
+    video_kbps = max(450, min(total_kbps - audio_kbps, 1600))
+
+    reason = ">500MB" if input_bytes > max_bytes else "codec/fmt"
     if reporter:
-        reporter.update(f"⚙️ Fast converting to 720p MP4 ({video_kbps} kbps, ultrafast)...", force=True)
+        reporter.update(f"⚙️ Converting ({reason}, {video_kbps}k)...", force=True)
 
     cmd = [
-        "ffmpeg", "-y", "-i", input_path,
+        "ffmpeg", "-y", "-v", "error", "-i", input_path,
         "-map", "0:v:0", "-map", "0:a:0?",
-        "-vf", "scale='min(1280,iw)':-2",
+        "-vf", "scale='trunc(min(1280,iw)/2)*2':-2",
         "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0",
         "-profile:v", "main", "-level", "4.0", "-pix_fmt", "yuv420p",
         "-b:v", f"{video_kbps}k",
         "-maxrate", f"{int(video_kbps * 1.15)}k",
         "-bufsize", f"{int(video_kbps * 2)}k",
-        "-c:a", "aac", "-b:a", f"{audio_kbps}k", "-ac", "2",
-        "-movflags", "+faststart",
-        output_path,
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    if copy_audio:
+        cmd.extend(["-c:a", "copy"])
+    elif info.get("has_audio", True):
+        cmd.extend(["-c:a", "aac", "-b:a", "96k", "-ac", "2"])
+    cmd.extend(["-movflags", "+faststart", output_path])
+
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        timeout=900,
+    )
     if res.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
         raise RuntimeError(f"FFmpeg failed: {res.stderr[-300:]}")
+
+    if os.path.abspath(input_path) != os.path.abspath(output_path):
+        try:
+            os.remove(input_path)
+        except OSError:
+            pass
     return output_path
 
 
@@ -568,7 +739,8 @@ async def main():
             if not msg or not msg.media:
                 raise RuntimeError(f"Message {MESSAGE_ID} not found or has no media in chat {BOT_PEER}")
 
-            orig_filename = (msg.file.name if msg.file and msg.file.name else "")
+            orig_filename = msg.file.name if msg.file and msg.file.name else ""
+            mime_type = (msg.file.mime_type or "").lower() if msg.file and getattr(msg.file, "mime_type", None) else ""
             display_title = normalize_title(RAW_TITLE, msg)
             clean_label = re.sub(r"\.mp4$", "", display_title, flags=re.I).strip()
             reporter.title = clean_label
@@ -612,9 +784,9 @@ async def main():
             upload_path = prepare_web_mp4(
                 raw_path,
                 ready_path,
-                orig_filename,
-                reporter,
-                keep_direct=DIRECT_STORAGE,
+                orig_filename=orig_filename,
+                mime_type=mime_type,
+                reporter=reporter,
             )
 
             reporter.update("☁️ Hunting fastest Archive.org server (10 fast tries)...", force=True)
