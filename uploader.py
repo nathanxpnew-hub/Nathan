@@ -13,7 +13,7 @@ from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.tl.types import PeerChannel, InputDocumentFileLocation
 from telethon.tl.functions.upload import GetFileRequest
-from telethon.errors import FloodWaitError, FileReferenceExpiredError
+from telethon.errors import FloodWaitError, FileReferenceExpiredError, AuthKeyDuplicatedError
 
 try:
     import cryptg  # noqa: F401
@@ -43,29 +43,24 @@ STORAGE_CHANNEL_ID = int(os.environ.get("STORAGE_CHANNEL_ID", "-1005854648037"))
 BRIDGE_DOMAIN = "https://filmmaya.online"
 CALLBACK_MARKER = "/tmp/callback_sent"
 
-# Existing vaults stay untouched so old stream links keep working
-PRIMARY_ITEM_ID = "vip-promo_202612"
-VAULT_PREFIX = "natimovies-vault-"
-EXISTING_VAULT_MAX = 12
-
 # Fresh neutral arc-bin- vaults for new uploads
-USE_NEW_VAULTS_ONLY = True
 NEW_VAULT_PREFIX = "arc-bin-"
-MAX_EPISODES_PER_ITEM = 350
 MAX_GB_PER_ITEM = 100
 
 # Video compatibility & size policy
-MAX_UNTOUCHED_MP4_MB = 500      # <= 500 MB + MP4 + H.264/yuv420p + stereo AAC -> direct upload (0s FFmpeg)
+MAX_UNTOUCHED_MP4_MB = 500      # <= 500 MB + MP4 + H.264/yuv420p + stereo AAC -> direct upload
 TARGET_MIN_COMPRESSED_MB = 280
 TARGET_MAX_COMPRESSED_MB = 460
 
-# Speed, cooldown & safety limits
-TELEGRAM_DL_CONCURRENCY = 8     # Concurrent pipelined 512 KB chunk requests
-COOLDOWN_SEC = 18               # 15-20s cooldown when GitHub / Archive.org / Telegram restricts
-UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming read buffer
-UPLOAD_SOCKET_TIMEOUT_SEC = 150
+# Speed, retry & safety limits (NO fake speed-cutoff cancels — let every healthy upload finish!)
+TELEGRAM_DL_CONCURRENCY = 8     # Fast pipelined 512 KB chunk requests
+COOLDOWN_SEC = 20
+MAX_RETRY_WAIT_SEC = 60
+MAX_UPLOAD_TRIES = 6            # Real errors only (HTTP 503/429/network drop)
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+UPLOAD_SOCKET_TIMEOUT_SEC = 180
 MAX_JOB_RUNTIME_SEC = 23 * 60   # Exit cleanly before GitHub Actions' 28-minute timeout
-PROGRESS_INTERVAL_SEC = 3.5
+PROGRESS_INTERVAL_SEC = 4.0
 
 ETHIOPIC_CONSONANTS = {
     0x1200: "h",  0x1208: "l",  0x1210: "h",  0x1218: "m",  0x1220: "s",
@@ -80,16 +75,29 @@ ETHIOPIC_VOWELS = ["e", "u", "i", "a", "ie", "i", "o", "wa"]
 GLOTTAL_VOWELS = ["a", "u", "i", "a", "e", "e", "o", "wa"]
 
 
-class SlowStorageNodeError(Exception):
-    pass
+class ArchiveRetryError(Exception):
+    def __init__(self, msg, retry_after=0):
+        super().__init__(msg)
+        self.retry_after = int(retry_after or 0)
 
 
-class ArchiveRestrictedError(Exception):
-    pass
+def is_disconnect_error(exc):
+    if isinstance(exc, (ConnectionError, AuthKeyDuplicatedError)):
+        return True
+    low = str(exc or "").lower()
+    return any(
+        k in low
+        for k in (
+            "cannot send requests while disconnected",
+            "disconnected",
+            "authkeyduplicated",
+            "connection closed",
+        )
+    )
 
 
 class LiveTelegramProgress:
-    """Non-blocking background reporter so Telegram edits never stall downloads/uploads."""
+    """Non-blocking background reporter so Telegram edits never slow downloads or uploads."""
 
     def __init__(self, title):
         self.title = title
@@ -107,7 +115,7 @@ class LiveTelegramProgress:
             self._thread.start()
 
     def _post(self, text):
-        headers = {}
+        headers = {"Content-Type": "application/json"}
         if CALLBACK_SECRET:
             headers["X-Telegram-Bot-Api-Secret-Token"] = CALLBACK_SECRET
         try:
@@ -142,12 +150,12 @@ class LiveTelegramProgress:
                         self._in_flight = False
 
     def update(self, body, force=False):
-        if not self._enabled:
+        if not self._enabled or self._stop:
             return
         now = time.time()
         if not force and (now - self.last_sent) < PROGRESS_INTERVAL_SEC:
             return
-        full_text = f"✅ {self.title}\n{body}"
+        full_text = f"✅ [GH] {self.title}\n{body}"
         if full_text == self.last_text:
             return
         self.last_sent = now
@@ -157,7 +165,7 @@ class LiveTelegramProgress:
         self._event.set()
 
     def flush(self):
-        if not self._enabled:
+        if not self._enabled or self._stop:
             return
         deadline = time.time() + 4.0
         while time.time() < deadline:
@@ -173,27 +181,30 @@ class LiveTelegramProgress:
         if leftover:
             self._post(leftover)
 
+    def cancel(self):
+        self._stop = True
+        with self._lock:
+            self._pending_text = None
+        self._event.set()
+
     def close(self):
-        self.flush()
+        if not self._stop:
+            self.flush()
         self._stop = True
         self._event.set()
 
 
 class ProgressFileReader:
-    def __init__(self, filepath, progress_cb, min_speed_mbps=0.0, cutoff_pct=15, max_waste_mb=40.0, stall_floor_mbps=0.0, win_sec=7.0):
+    """Streams 1 MB chunks and reports live speed without aborting normal uploads."""
+
+    def __init__(self, filepath, progress_cb):
         self._f = open(filepath, "rb")
         self._size = os.path.getsize(filepath)
         self._read_bytes = 0
         self._start_time = time.time()
         self._win_start = self._start_time
         self._win_bytes = 0
-        self._slow_windows = 0
         self._cb = progress_cb
-        self._min_speed_mbps = min_speed_mbps
-        self._cutoff_pct = cutoff_pct
-        self._max_waste_mb = max_waste_mb
-        self._stall_floor_mbps = stall_floor_mbps
-        self._win_sec = win_sec
 
     def __len__(self):
         return self._size
@@ -208,7 +219,6 @@ class ProgressFileReader:
             self._start_time = time.time()
             self._win_start = self._start_time
             self._win_bytes = 0
-            self._slow_windows = 0
         return pos
 
     def read(self, size=-1):
@@ -219,12 +229,10 @@ class ProgressFileReader:
             n = len(chunk)
             self._read_bytes += n
             self._win_bytes += n
-
             elapsed = max(now - self._start_time, 0.05)
             mb_done = self._read_bytes / (1024 * 1024)
             mb_total = self._size / (1024 * 1024)
             pct = min(100, int((self._read_bytes / max(self._size, 1)) * 100))
-
             win_elapsed = now - self._win_start
             live_speed = (
                 (self._win_bytes / (1024 * 1024)) / max(win_elapsed, 0.05)
@@ -232,26 +240,7 @@ class ProgressFileReader:
                 else (mb_done / elapsed)
             )
             self._cb(pct, mb_done, mb_total, live_speed)
-
-            if elapsed >= self._win_sec and win_elapsed >= self._win_sec:
-                # Early aggressive cutoff during initial fast-node hunt
-                if (
-                    self._min_speed_mbps > 0
-                    and pct < self._cutoff_pct
-                    and mb_done < self._max_waste_mb
-                    and live_speed < self._min_speed_mbps
-                ):
-                    raise SlowStorageNodeError(f"Slow node ({live_speed:.2f} MB/s)")
-
-                # Mid-upload stall detector so a crawling node never drags an upload out 15+ min
-                if self._stall_floor_mbps > 0 and pct < 80:
-                    if live_speed < self._stall_floor_mbps:
-                        self._slow_windows += 1
-                        if self._slow_windows >= 2:
-                            raise SlowStorageNodeError(f"Speed dropped to {live_speed:.2f} MB/s")
-                    else:
-                        self._slow_windows = 0
-
+            if win_elapsed >= 8.0:
                 self._win_start = now
                 self._win_bytes = 0
         return chunk
@@ -268,13 +257,15 @@ def format_duration(seconds):
 
 def is_permanent_error(err_text):
     low = (err_text or "").lower()
-    markers = (
-        "not found or has no media",
-        "is not a member of",
-        "channelprivateerror",
-        "messageidinvaliderror",
+    return any(
+        m in low
+        for m in (
+            "not found or has no media",
+            "is not a member of",
+            "channelprivateerror",
+            "messageidinvaliderror",
+        )
     )
-    return any(m in low for m in markers)
 
 
 def amharic_to_latin(text):
@@ -327,7 +318,6 @@ def build_remote_name(display_title):
     else:
         series_name = clean_base
         ep_num = None
-
     latin_series = amharic_to_latin(series_name)
     file_series = re.sub(r"[^A-Za-z0-9]+", "_", latin_series).strip("_") or "Series"
     return f"{file_series}_Ep{ep_num}.mp4" if ep_num else f"{file_series}.mp4"
@@ -376,12 +366,8 @@ def probe_video_info(filepath, orig_filename="", mime_type=""):
     try:
         proc = subprocess.run(
             [
-                "ffprobe",
-                "-v", "error",
-                "-print_format", "json",
-                "-show_format",
-                "-show_streams",
-                filepath,
+                "ffprobe", "-v", "error", "-print_format", "json",
+                "-show_format", "-show_streams", filepath,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -399,7 +385,6 @@ def probe_video_info(filepath, orig_filename="", mime_type=""):
     format_name = str(fmt.get("format_name", "")).lower()
     ext = os.path.splitext(orig_filename or "")[1].lower()
     mime = (mime_type or "").lower()
-
     non_mp4_exts = (".mkv", ".avi", ".mov", ".webm", ".flv", ".ts", ".wmv", ".m4v", ".3gp", ".ogv")
     non_mp4_formats = ("matroska", "avi", "webm", "mpegts", "flv", "asf")
     mime_ok = (mime == "" or mime.startswith("video/mp4") or mime == "application/octet-stream")
@@ -441,10 +426,9 @@ def probe_video_info(filepath, orig_filename="", mime_type=""):
         a_codec = str(audio_stream.get("codec_name", "")).lower()
         channels = int(audio_stream.get("channels", 2) or 2)
         try:
-            audio_bps = int(audio_stream.get("bit_rate") or 0)
+            info["audio_bps"] = int(audio_stream.get("bit_rate") or 0)
         except (ValueError, TypeError):
-            audio_bps = 0
-        info["audio_bps"] = audio_bps
+            info["audio_bps"] = 0
         info["audio_ok"] = (a_codec == "aac" and channels <= 2)
     else:
         info["audio_ok"] = True
@@ -458,7 +442,6 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
     mb_size = input_bytes / (1024 * 1024)
     info = probe_video_info(input_path, orig_filename=orig_filename, mime_type=mime_type)
 
-    # 1. Ready MP4 <= 500 MB -> upload directly (0s FFmpeg)
     if (
         input_bytes <= max_bytes
         and info["is_mp4_container"]
@@ -467,13 +450,12 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
         and mp4_has_faststart(input_path)
     ):
         if reporter:
-            reporter.update(f"⚡ Direct upload ({mb_size:.0f} MB MP4 ≤ 500MB)", force=True)
+            reporter.update(f"⚡ Direct upload ({mb_size:.0f} MB MP4)", force=True)
         return input_path, "direct"
 
-    # 2. <= 500 MB with H.264/yuv420p + stereo AAC -> instant remux (no video re-encode)
     if input_bytes <= max_bytes and info["video_ok"] and info["audio_ok"]:
         if reporter:
-            reporter.update(f"⚡ Fast remuxing {mb_size:.0f} MB to web MP4 (no re-encode)...", force=True)
+            reporter.update(f"⚡ Fast remuxing {mb_size:.0f} MB to MP4...", force=True)
         res = subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error", "-i", input_path,
@@ -495,7 +477,6 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
                     pass
             return output_path, "remux"
 
-    # 3. <= 500 MB with H.264/yuv420p + non-AAC/surround audio -> copy video, convert audio only
     if input_bytes <= max_bytes and info["video_ok"] and not info["audio_ok"]:
         if reporter:
             reporter.update(f"⚡ Audio -> AAC ({mb_size:.0f} MB, video copy)...", force=True)
@@ -522,18 +503,14 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
                     pass
             return output_path, "audio-aac"
 
-    # 4. > 500 MB or non-H.264 / incompatible format -> full 720p MP4 conversion
     safe_duration = max(info.get("duration", 0.0) or 0.0, 10.0)
     target_mb = min(
         TARGET_MAX_COMPRESSED_MB,
         max(TARGET_MIN_COMPRESSED_MB, int((safe_duration / 60.0) * 6.0)),
     )
-    target_bytes = target_mb * 1024 * 1024
     copy_audio = info.get("audio_ok", False) and info.get("has_audio", False) and info.get("audio_bps", 0) <= 192000
     audio_kbps = 96 if info.get("has_audio", True) else 0
-    total_kbps = int((target_bytes * 8) / safe_duration / 1000)
-    video_kbps = max(450, min(total_kbps - audio_kbps, 1600))
-
+    video_kbps = max(450, min(int((target_mb * 1024 * 1024 * 8) / safe_duration / 1000) - audio_kbps, 1600))
     reason = f"{mb_size:.0f}MB >500MB" if input_bytes > max_bytes else f"{mb_size:.0f}MB codec/fmt"
     if reporter:
         reporter.update(f"⚙️ Converting ({reason}, {video_kbps}k)...", force=True)
@@ -554,16 +531,9 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
         cmd.extend(["-c:a", "aac", "-b:a", "96k", "-ac", "2"])
     cmd.extend(["-movflags", "+faststart", output_path])
 
-    res = subprocess.run(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-        timeout=900,
-    )
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", timeout=900)
     if res.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
-        raise RuntimeError(f"FFmpeg failed: {res.stderr[-300:]}")
+        raise RuntimeError(f"FFmpeg failed: {res.stderr[-250:]}")
 
     if os.path.abspath(input_path) != os.path.abspath(output_path):
         try:
@@ -573,58 +543,13 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
     return output_path, f"encode({reason})"
 
 
-def _random_suffix(length=8):
-    alphabet = string.ascii_lowercase + string.digits
-    return "".join(random.choice(alphabet) for _ in range(length))
-
-
 def new_fresh_bucket_id():
-    return f"{NEW_VAULT_PREFIX}{random.randint(13, 999)}-{_random_suffix(8)}"
+    suffix = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
+    return f"{NEW_VAULT_PREFIX}{random.randint(13, 999)}-{suffix}"
 
 
-def pick_active_archive_item(force_new=False):
-    max_bytes = MAX_GB_PER_ITEM * (1024 ** 3)
-
-    if not USE_NEW_VAULTS_ONLY and not force_new:
-        existing_candidates = [PRIMARY_ITEM_ID] + [
-            f"{VAULT_PREFIX}{i}" for i in range(2, EXISTING_VAULT_MAX + 1)
-        ]
-        for item_id in existing_candidates:
-            try:
-                res = requests.get(f"https://archive.org/metadata/{item_id}", timeout=6)
-                if not res.ok:
-                    continue
-                data = res.json() if res.text else {}
-                if not data or not data.get("metadata"):
-                    continue
-
-                files = data.get("files", [])
-                mp4_files = [f for f in files if str(f.get("name", "")).lower().endswith(".mp4")]
-                total_bytes = sum(int(f.get("size", 0) or 0) for f in mp4_files)
-
-                if len(mp4_files) < MAX_EPISODES_PER_ITEM and total_bytes < max_bytes:
-                    return item_id, False
-            except Exception:
-                continue
-
-    return new_fresh_bucket_id(), True
-
-
-def _put_to_bucket(
-    filepath,
-    item_id,
-    remote_name,
-    is_new_bucket,
-    reporter=None,
-    min_speed=0.0,
-    cutoff_pct=15,
-    max_waste_mb=40.0,
-    stall_floor=0.0,
-    win_sec=7.0,
-    socket_timeout=UPLOAD_SOCKET_TIMEOUT_SEC,
-    label="",
-):
-    base_url = f"https://s3.us.archive.org/{item_id}/{remote_name}"
+def _put_to_archive(filepath, item_id, remote_name, reporter, try_num):
+    url = f"https://s3.us.archive.org/{item_id}/{remote_name}"
     file_size = os.path.getsize(filepath)
     headers = {
         "Authorization": f"LOW {IA_ACCESS_KEY}:{IA_SECRET_KEY}",
@@ -634,34 +559,24 @@ def _put_to_bucket(
         "Connection": "close",
         "x-archive-auto-make-bucket": "1",
         "x-archive-queue-derive": "0",
+        "x-archive-size-hint": str(MAX_GB_PER_ITEM * (1024 ** 3)),
+        "x-archive-meta-mediatype": "movies",
+        "x-archive-meta-collection": "opensource_movies",
+        "x-archive-meta-title": item_id,
     }
-    if is_new_bucket:
-        headers["x-archive-size-hint"] = str(MAX_GB_PER_ITEM * (1024 ** 3))
-        headers["x-archive-meta-mediatype"] = "movies"
-        headers["x-archive-meta-collection"] = "opensource_movies"
-        headers["x-archive-meta-title"] = item_id
-
-    url = base_url
     active_node = "s3.us.archive.org"
+    try_label = f" (retry #{try_num})" if try_num > 1 else ""
 
     def on_upload_chunk(pct, mb_done, mb_total, speed):
         if reporter:
             reporter.update(
-                f"☁️ Uploading ({active_node}){label}: {pct}% ({mb_done:.1f} / {mb_total:.1f} MB)\n⚡ Speed: {speed:.2f} MB/s"
+                f"☁️ Uploading ({active_node}){try_label}: {pct}% ({mb_done:.1f} / {mb_total:.1f} MB)\n⚡ Speed: {speed:.2f} MB/s"
             )
 
-    reader = ProgressFileReader(
-        filepath,
-        on_upload_chunk,
-        min_speed_mbps=min_speed,
-        cutoff_pct=cutoff_pct,
-        max_waste_mb=max_waste_mb,
-        stall_floor_mbps=stall_floor,
-        win_sec=win_sec,
-    )
+    reader = ProgressFileReader(filepath, on_upload_chunk)
     session = requests.Session()
-    t_up = time.time()
     resp = None
+    t_up = time.time()
     try:
         for _ in range(5):
             reader.seek(0)
@@ -671,7 +586,7 @@ def _put_to_bucket(
                 data=reader,
                 headers=headers,
                 allow_redirects=False,
-                timeout=(20, socket_timeout),
+                timeout=(20, UPLOAD_SOCKET_TIMEOUT_SEC),
             )
             if resp.status_code in (301, 302, 307, 308) and "Location" in resp.headers:
                 url = resp.headers["Location"]
@@ -679,6 +594,7 @@ def _put_to_bucket(
                 if host:
                     active_node = host.split(".")[0]
                 resp.close()
+                resp = None
                 continue
             break
 
@@ -688,102 +604,64 @@ def _put_to_bucket(
             return avg_speed, active_node
 
         code = resp.status_code if resp is not None else 0
-        body = (resp.text or "")[:200] if resp is not None else "No response"
-        low = body.lower()
-        if code in (429, 503, 502, 504, 500, 403) or any(
-            k in low for k in ("slowdown", "slow down", "rate", "too many", "busy", "overloaded")
-        ):
-            raise ArchiveRestrictedError(f"HTTP {code}: {body[:120]}")
-        raise RuntimeError(f"HTTP {code}: {body[:160]}")
-    except (SlowStorageNodeError, ArchiveRestrictedError):
+        raw_retry = resp.headers.get("Retry-After", "") if resp is not None else ""
+        retry_after = int(raw_retry) if raw_retry.isdigit() else 0
+        body = (resp.text or "")[:160] if resp is not None else "No response"
+        short_reason = "busy" if code in (429, 503) or "slowdown" in body.lower() or "slow down" in body.lower() else f"HTTP {code}"
+        raise ArchiveRetryError(f"{short_reason} (HTTP {code})", retry_after=retry_after)
+    except ArchiveRetryError:
         raise
     except requests.RequestException as e:
-        raise ArchiveRestrictedError(f"Network error: {str(e)[:120]}")
+        raise ArchiveRetryError(f"Network blip ({str(e)[:60]})")
     finally:
+        if resp is not None:
+            resp.close()
         reader.close()
         session.close()
 
 
 def upload_to_archive_direct(filepath, remote_name, reporter=None, job_start_time=None):
     start_ts = job_start_time or time.time()
-    # Each try rotates to a fresh bucket so Archive.org doesn't pin retries onto one slow node
-    plan = [
-        # (tries, min_speed, cutoff_pct, max_waste_mb, stall_floor, win_sec, socket_timeout, stage_name)
-        (5, 6.0, 15, 40.0, 1.5, 7.0, 120, "Turbo"),
-        (5, 3.0, 18, 50.0, 1.0, 8.0, 150, "Fast"),
-        (6, 0.0, 15, 50.0, 0.9, 10.0, 180, "Steady"),
-        (3, 0.0, 15, 50.0, 0.0, 12.0, 240, "Finish"),
-    ]
-
-    try_num = 0
-    consecutive_slow = 0
     last_err = "Archive.org upload failed"
 
-    for tries, min_spd, cut_pct, max_waste, stall_fl, win_s, sock_to, stage_name in plan:
-        for _ in range(tries):
-            if (time.time() - start_ts) >= MAX_JOB_RUNTIME_SEC:
-                raise RuntimeError("Reached 23m safety limit — retrying same episode")
+    for try_num in range(1, MAX_UPLOAD_TRIES + 1):
+        if (time.time() - start_ts) >= MAX_JOB_RUNTIME_SEC:
+            raise RuntimeError("Reached 23m safety limit — returning to queue")
 
-            try_num += 1
-            item_id, is_new_bucket = pick_active_archive_item(force_new=True)
-            label = f" [{stage_name} #{try_num}]"
-
-            try:
-                avg_speed, node = _put_to_bucket(
-                    filepath,
-                    item_id,
-                    remote_name,
-                    is_new_bucket,
-                    reporter=reporter,
-                    min_speed=min_spd,
-                    cutoff_pct=cut_pct,
-                    max_waste_mb=max_waste,
-                    stall_floor=stall_fl,
-                    win_sec=win_s,
-                    socket_timeout=sock_to,
-                    label=label,
-                )
-                return f"{BRIDGE_DOMAIN}/ia/{item_id}/{remote_name}", avg_speed, node
-            except SlowStorageNodeError as e:
-                last_err = str(e)
-                consecutive_slow += 1
-                if consecutive_slow >= 3:
-                    consecutive_slow = 0
-                    if reporter:
-                        reporter.update(f"🧊 {last_err} — cooling down {COOLDOWN_SEC}s then switching server...", force=True)
-                    time.sleep(COOLDOWN_SEC)
-                else:
-                    if reporter:
-                        reporter.update(f"🔄 {last_err}{label} — jumping to faster server...", force=True)
-                    time.sleep(1.5)
-            except ArchiveRestrictedError as e:
-                last_err = str(e)
-                consecutive_slow = 0
+        item_id = new_fresh_bucket_id()
+        try:
+            avg_speed, node = _put_to_archive(filepath, item_id, remote_name, reporter, try_num)
+            return f"{BRIDGE_DOMAIN}/ia/{item_id}/{remote_name}", avg_speed, node, try_num
+        except ArchiveRetryError as e:
+            last_err = str(e)
+            print(f"[UP] {remote_name} try #{try_num}/{MAX_UPLOAD_TRIES} failed: {last_err}")
+            if try_num < MAX_UPLOAD_TRIES:
+                backoff = min(COOLDOWN_SEC + (try_num - 1) * 10, MAX_RETRY_WAIT_SEC)
+                wait_s = min(max(e.retry_after, backoff), MAX_RETRY_WAIT_SEC)
                 if reporter:
-                    reporter.update(f"🧊 Archive.org busy/restricted — cooling down {COOLDOWN_SEC}s ({last_err[:70]})", force=True)
-                time.sleep(COOLDOWN_SEC)
-            except RuntimeError as e:
-                last_err = str(e)
-                consecutive_slow = 0
-                if reporter:
-                    reporter.update(f"🧊 Archive.org error — cooling down {COOLDOWN_SEC}s ({last_err[:70]})", force=True)
-                time.sleep(COOLDOWN_SEC)
+                    reporter.update(f"🧊 Archive.org {last_err} — waiting {wait_s}s then retrying...", force=True)
+                time.sleep(wait_s)
 
-    raise RuntimeError(f"Archive.org upload exhausted retries -> {last_err}")
+    raise RuntimeError(f"Archive.org failed after {MAX_UPLOAD_TRIES} tries: {last_err}")
 
 
-def notify_queue_next(status="done", error_msg="", permanent=False):
+def notify_queue_next(status="done", error_msg="", permanent=False, release_no_penalty=False, delete_status_msg=False):
     if not CALLBACK_URL:
         return
-    headers = {}
+    headers = {"Content-Type": "application/json"}
     if CALLBACK_SECRET:
         headers["X-Telegram-Bot-Api-Secret-Token"] = CALLBACK_SECRET
     payload = {
         "action": "archive_done",
+        "runner_id": "gh-single",
         "queue_id": QUEUE_ID,
         "status": status,
         "error": (error_msg or "")[:200],
         "permanent": bool(permanent),
+        "release_no_penalty": bool(release_no_penalty),
+        "delete_status_msg": bool(delete_status_msg),
+        "status_chat_id": STATUS_CHAT_ID,
+        "status_message_id": STATUS_MESSAGE_ID,
     }
     for attempt in range(1, 5):
         try:
@@ -830,14 +708,14 @@ async def resolve_chat_entity(client, target_id, label):
                 if getattr(me, "username", None)
                 else f"{me.first_name or 'Account'} (ID: {me.id})"
             )
-            raise RuntimeError(f"Telegram account {acct} is not a member of {label} ({target_id}). Add it to that channel first.")
+            raise RuntimeError(f"Telegram account {acct} is not a member of {label} ({target_id}).")
 
 
 async def fast_download_document(client, source_entity, msg, dest_path, reporter=None, job_start_time=None):
-    """Pipelined concurrent 512 KB chunk downloader with per-chunk retry & FloodWait cooldown."""
+    """Pipelined concurrent 512 KB chunk downloader with quiet disconnect handling."""
     doc = msg.document
     file_size = getattr(doc, "size", 0) or 0
-    part_size = 512 * 1024  # Max Telegram GetFileRequest chunk size
+    part_size = 512 * 1024
     if file_size <= part_size * 2:
         return await client.download_file(doc, dest_path, part_size_kb=512)
 
@@ -885,11 +763,15 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
                         state["err"] = RuntimeError("Reached 23m safety limit during download")
                         stop_event.set()
                         return
+                    if not client.is_connected():
+                        state["err"] = ConnectionError("Cannot send requests while disconnected")
+                        stop_event.set()
+                        return
                     try:
                         req = GetFileRequest(location=location, offset=offset, limit=part_size)
                         res = await client._call(sender, req) if sender is not None else await client(req)
                         if not hasattr(res, "bytes") or not res.bytes:
-                            raise RuntimeError("Empty chunk or CDN redirect")
+                            raise RuntimeError("Empty chunk")
                         os.pwrite(fd, res.bytes, offset)
                         state["received"] += len(res.bytes)
                         if reporter:
@@ -910,7 +792,7 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
                             return
                         wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
                         if reporter:
-                            reporter.update(f"🧊 Telegram rate-limit — cooling down {wait_s}s...", force=True)
+                            reporter.update(f"🧊 Telegram rate-limit — waiting {wait_s}s...", force=True)
                         await asyncio.sleep(wait_s)
                     except FileReferenceExpiredError:
                         net_tries += 1
@@ -929,6 +811,10 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
                                     thumb_size="",
                                 )
                     except Exception as e:
+                        if is_disconnect_error(e):
+                            state["err"] = e
+                            stop_event.set()
+                            return
                         net_tries += 1
                         if net_tries >= 4:
                             state["err"] = e
@@ -936,8 +822,7 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
                             return
                         await asyncio.sleep(min(2 * net_tries, 6))
 
-        tasks = [asyncio.create_task(worker()) for _ in range(TELEGRAM_DL_CONCURRENCY)]
-        await asyncio.gather(*tasks)
+        await asyncio.gather(*[asyncio.create_task(worker()) for _ in range(TELEGRAM_DL_CONCURRENCY)])
 
         if state["err"] is not None:
             raise state["err"]
@@ -955,7 +840,7 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
 
 async def main():
     t0 = time.time()
-    print(f"Starting uploader (cryptg={'ON' if CRYPTG_OK else 'OFF'}, dl_workers={TELEGRAM_DL_CONCURRENCY})")
+    print(f"Starting GitHub uploader (cryptg={'ON' if CRYPTG_OK else 'OFF'}, dl_workers={TELEGRAM_DL_CONCURRENCY}, no_speed_cutoffs=ON)")
     clean_header = re.sub(r"\.mp4$", "", RAW_TITLE, flags=re.I).strip() or f"Episode {MESSAGE_ID}"
     reporter = LiveTelegramProgress(clean_header)
 
@@ -969,160 +854,196 @@ async def main():
             retry_delay=3,
             flood_sleep_threshold=60,
         ) as client:
-            source_entity = await resolve_chat_entity(client, BOT_PEER, "Source Channel")
-            storage_entity = await resolve_chat_entity(client, STORAGE_CHANNEL_ID, "Website Movie Storage")
 
-            msg = None
-            for fetch_try in range(1, 5):
-                try:
-                    msg = await client.get_messages(source_entity, ids=MESSAGE_ID)
-                    break
-                except FloodWaitError as fw:
-                    wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
-                    reporter.update(f"🧊 Telegram rate-limit — cooling down {wait_s}s...", force=True)
+            async def ensure_connected():
+                if client.is_connected():
+                    return True
+                for attempt in range(1, 4):
+                    wait_s = attempt * 5
+                    print(f"[TG] Disconnected — quiet reconnect {attempt}/3 in {wait_s}s...")
                     await asyncio.sleep(wait_s)
-                except Exception as fetch_exc:
-                    if fetch_try == 4:
-                        raise
-                    reporter.update(f"⏳ Retrying Telegram message fetch ({fetch_try}/4): {str(fetch_exc)[:60]}", force=True)
-                    await asyncio.sleep(4)
+                    try:
+                        await client.connect()
+                        if await client.is_user_authorized() and await client.get_me():
+                            print(f"[TG] Reconnected cleanly on attempt {attempt}/3.")
+                            return True
+                    except AuthKeyDuplicatedError:
+                        print("[TG] AuthKeyDuplicatedError — releasing silently.")
+                        return False
+                    except Exception as e:
+                        print(f"[TG] Reconnect attempt {attempt}/3 failed: {e}")
+                return False
 
-            if not msg or not msg.media:
-                raise RuntimeError(f"Message {MESSAGE_ID} not found or has no media in chat {BOT_PEER}")
-
-            orig_filename = msg.file.name if msg.file and msg.file.name else ""
-            mime_type = (msg.file.mime_type or "").lower() if msg.file and getattr(msg.file, "mime_type", None) else ""
-            display_title = normalize_title(RAW_TITLE, msg)
-            clean_label = re.sub(r"\.mp4$", "", display_title, flags=re.I).strip()
-            reporter.title = clean_label
-            remote_name = build_remote_name(display_title)
-
-            raw_path = "/tmp/raw_video"
-            t_dl = time.time()
-            dl_done = False
-
-            if msg.document:
+            for ep_try in range(2):
                 try:
-                    reporter.update(f"⬇️ Downloading (x{TELEGRAM_DL_CONCURRENCY}): 0%...", force=True)
-                    await fast_download_document(
-                        client,
-                        source_entity,
-                        msg,
-                        raw_path,
-                        reporter=reporter,
-                        job_start_time=t0,
-                    )
-                    if os.path.exists(raw_path) and os.path.getsize(raw_path) > 0:
-                        dl_done = True
-                except Exception as fast_exc:
-                    print(f"Fast download fallback triggered: {fast_exc}")
-                    try:
-                        if os.path.exists(raw_path):
-                            os.remove(raw_path)
-                    except OSError:
-                        pass
-
-            if not dl_done:
-                def on_dl_progress(received, total):
-                    if not total:
-                        return
-                    elapsed = max(time.time() - t_dl, 0.05)
-                    mb_done = received / (1024 * 1024)
-                    mb_total = total / (1024 * 1024)
-                    pct = min(100, int((received / total) * 100))
-                    speed = mb_done / elapsed
-                    reporter.update(
-                        f"⬇️ Downloading (fallback): {pct}% ({mb_done:.1f} / {mb_total:.1f} MB)\n⚡ Speed: {speed:.2f} MB/s"
-                    )
-
-                for dl_try in range(1, 5):
-                    try:
-                        t_dl = time.time()
-                        reporter.update(
-                            f"🔄 Fallback download (try {dl_try}/4)...",
-                            force=True,
+                    if not await ensure_connected():
+                        reporter.cancel()
+                        notify_queue_next(
+                            "failed",
+                            error_msg="Telegram disconnected — released silently",
+                            release_no_penalty=True,
+                            delete_status_msg=True,
                         )
-                        if msg.document:
-                            await client.download_file(msg.document, raw_path, part_size_kb=512, progress_callback=on_dl_progress)
-                        else:
-                            raw_path = await msg.download_media(file=raw_path, progress_callback=on_dl_progress)
-                        if os.path.exists(raw_path) and os.path.getsize(raw_path) > 0:
+                        return
+
+                    source_entity = await resolve_chat_entity(client, BOT_PEER, "Source Channel")
+                    storage_entity = await resolve_chat_entity(client, STORAGE_CHANNEL_ID, "Website Movie Storage")
+
+                    msg = None
+                    for fetch_try in range(1, 5):
+                        try:
+                            msg = await client.get_messages(source_entity, ids=MESSAGE_ID)
                             break
-                        raise RuntimeError("Downloaded file is empty")
-                    except FloodWaitError as fw:
-                        wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
-                        reporter.update(f"🧊 Telegram rate-limit — cooling down {wait_s}s...", force=True)
-                        await asyncio.sleep(wait_s)
-                    except Exception as dl_exc:
-                        if dl_try == 4:
-                            raise
-                        reporter.update(f"🧊 Download blip — cooling down {COOLDOWN_SEC}s ({str(dl_exc)[:55]})", force=True)
-                        await asyncio.sleep(COOLDOWN_SEC)
+                        except FloodWaitError as fw:
+                            wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
+                            reporter.update(f"🧊 Telegram rate-limit — waiting {wait_s}s...", force=True)
+                            await asyncio.sleep(wait_s)
+                        except Exception as fetch_exc:
+                            if is_disconnect_error(fetch_exc) or fetch_try == 4:
+                                raise
+                            await asyncio.sleep(4)
 
-            dl_sec = max(time.time() - t_dl, 0.1)
-            dl_mb = os.path.getsize(raw_path) / (1024 * 1024)
-            dl_speed = dl_mb / dl_sec
+                    if not msg or not msg.media:
+                        raise RuntimeError(f"Message {MESSAGE_ID} not found or has no media in chat {BOT_PEER}")
 
-            ready_path = "/tmp/ready_episode.mp4"
-            upload_path, prep_mode = prepare_web_mp4(
-                raw_path,
-                ready_path,
-                orig_filename=orig_filename,
-                mime_type=mime_type,
-                reporter=reporter,
-            )
+                    orig_filename = msg.file.name if msg.file and msg.file.name else ""
+                    mime_type = (msg.file.mime_type or "").lower() if msg.file and getattr(msg.file, "mime_type", None) else ""
+                    display_title = normalize_title(RAW_TITLE, msg)
+                    clean_label = re.sub(r"\.mp4$", "", display_title, flags=re.I).strip()
+                    reporter.title = clean_label
+                    remote_name = build_remote_name(display_title)
 
-            t_up = time.time()
-            reporter.update("☁️ Hunting fastest Archive.org server...", force=True)
-            stream_url, avg_upload_mbps, best_node = upload_to_archive_direct(
-                upload_path,
-                remote_name,
-                reporter,
-                job_start_time=t0,
-            )
-            up_sec = max(time.time() - t_up, 0.1)
+                    raw_path = "/tmp/raw_video"
+                    t_dl = time.time()
+                    dl_done = False
 
-            for send_try in range(1, 7):
-                try:
-                    if DIRECT_STORAGE:
-                        post_text = f"{clean_label} — Stream link ready:\n{stream_url}"
-                        reply_id = REPLY_TO_MESSAGE_ID or MESSAGE_ID
-                        await client.send_message(storage_entity, post_text, reply_to=reply_id)
-                    else:
-                        post_text = f"{display_title} — Stream link ready:\n{stream_url}"
-                        await client.send_message(storage_entity, post_text)
-                    break
-                except FloodWaitError as fw:
-                    wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
-                    reporter.update(f"🧊 Telegram reply cooldown {wait_s}s...", force=True)
-                    await asyncio.sleep(wait_s)
-                except Exception as send_exc:
-                    if send_try == 6:
-                        raise
-                    reporter.update(f"⏳ Retrying Telegram reply ({send_try}/6): {str(send_exc)[:60]}", force=True)
-                    await asyncio.sleep(4)
+                    if msg.document:
+                        try:
+                            reporter.update(f"⬇️ Downloading (x{TELEGRAM_DL_CONCURRENCY}): 0%...", force=True)
+                            await fast_download_document(
+                                client, source_entity, msg, raw_path, reporter=reporter, job_start_time=t0
+                            )
+                            dl_done = os.path.exists(raw_path) and os.path.getsize(raw_path) > 0
+                        except Exception as fast_exc:
+                            if is_disconnect_error(fast_exc):
+                                raise
+                            print(f"Fast download fallback: {fast_exc}")
+                            try:
+                                if os.path.exists(raw_path):
+                                    os.remove(raw_path)
+                            except OSError:
+                                pass
 
-            total_elapsed = format_duration(time.time() - t0)
-            reporter.update(
-                f"🎉 Uploaded in {total_elapsed} [{prep_mode}]\n"
-                f"⬇️ DL: {format_duration(dl_sec)} ({dl_speed:.2f} MB/s) | ☁️ UP: {format_duration(up_sec)} ({avg_upload_mbps:.2f} MB/s, {best_node})\n"
-                f"🔗 {stream_url}",
-                force=True,
-            )
-            print(f"SUCCESS in {total_elapsed} (DL {dl_sec:.1f}s @ {dl_speed:.2f} MB/s | UP {up_sec:.1f}s @ {avg_upload_mbps:.2f} MB/s | {prep_mode}) -> {stream_url}")
+                    if not dl_done:
+                        def on_dl_progress(received, total):
+                            if not total:
+                                return
+                            elapsed = max(time.time() - t_dl, 0.05)
+                            mb_done = received / (1024 * 1024)
+                            mb_total = total / (1024 * 1024)
+                            pct = min(100, int((received / total) * 100))
+                            reporter.update(
+                                f"⬇️ Downloading (fallback): {pct}% ({mb_done:.1f} / {mb_total:.1f} MB)\n⚡ Speed: {mb_done / elapsed:.2f} MB/s"
+                            )
+
+                        for dl_try in range(1, 5):
+                            if not await ensure_connected():
+                                raise ConnectionError("Cannot send requests while disconnected")
+                            try:
+                                t_dl = time.time()
+                                if msg.document:
+                                    await client.download_file(msg.document, raw_path, part_size_kb=512, progress_callback=on_dl_progress)
+                                else:
+                                    raw_path = await msg.download_media(file=raw_path, progress_callback=on_dl_progress)
+                                if os.path.exists(raw_path) and os.path.getsize(raw_path) > 0:
+                                    break
+                                raise RuntimeError("Downloaded file is empty")
+                            except FloodWaitError as fw:
+                                wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
+                                reporter.update(f"🧊 Telegram rate-limit — waiting {wait_s}s...", force=True)
+                                await asyncio.sleep(wait_s)
+                            except Exception as dl_exc:
+                                if is_disconnect_error(dl_exc) or dl_try == 4:
+                                    raise
+                                await asyncio.sleep(COOLDOWN_SEC)
+
+                    dl_sec = max(time.time() - t_dl, 0.1)
+                    dl_mb = os.path.getsize(raw_path) / (1024 * 1024)
+                    dl_speed = dl_mb / dl_sec
+
+                    ready_path = "/tmp/ready_episode.mp4"
+                    upload_path, prep_mode = prepare_web_mp4(
+                        raw_path, ready_path, orig_filename=orig_filename, mime_type=mime_type, reporter=reporter
+                    )
+
+                    t_up = time.time()
+                    reporter.update("☁️ Uploading to Archive.org...", force=True)
+                    stream_url, avg_upload_mbps, best_node, up_tries = upload_to_archive_direct(
+                        upload_path, remote_name, reporter, job_start_time=t0
+                    )
+                    up_sec = max(time.time() - t_up, 0.1)
+
+                    for send_try in range(1, 7):
+                        if not await ensure_connected():
+                            raise ConnectionError("Cannot send requests while disconnected")
+                        try:
+                            if DIRECT_STORAGE:
+                                post_text = f"{clean_label} — Stream link ready:\n{stream_url}"
+                                await client.send_message(storage_entity, post_text, reply_to=REPLY_TO_MESSAGE_ID or MESSAGE_ID)
+                            else:
+                                await client.send_message(storage_entity, f"{display_title} — Stream link ready:\n{stream_url}")
+                            break
+                        except FloodWaitError as fw:
+                            wait_s = max(int(getattr(fw, "seconds", 0) or 0) + 2, COOLDOWN_SEC)
+                            reporter.update(f"🧊 Telegram reply wait {wait_s}s...", force=True)
+                            await asyncio.sleep(wait_s)
+                        except Exception as send_exc:
+                            if is_disconnect_error(send_exc):
+                                if await ensure_connected():
+                                    continue
+                                raise
+                            if send_try == 6:
+                                raise
+                            await asyncio.sleep(4)
+
+                    total_elapsed = format_duration(time.time() - t0)
+                    try_note = f", try #{up_tries}" if up_tries > 1 else ""
+                    reporter.update(
+                        f"🎉 Uploaded in {total_elapsed} [{prep_mode}]\n"
+                        f"⬇️ DL: {format_duration(dl_sec)} ({dl_speed:.2f} MB/s) | ☁️ UP: {format_duration(up_sec)} ({avg_upload_mbps:.2f} MB/s, {best_node}{try_note})\n"
+                        f"🔗 {stream_url}",
+                        force=True,
+                    )
+                    print(f"SUCCESS in {total_elapsed} (DL {dl_speed:.2f} MB/s | UP {avg_upload_mbps:.2f} MB/s{try_note} | {prep_mode}) -> {stream_url}")
+                    notify_queue_next("done")
+                    return
+
+                except Exception as exc:
+                    if is_disconnect_error(exc):
+                        if not isinstance(exc, AuthKeyDuplicatedError) and ep_try == 0 and await ensure_connected():
+                            print("[TG] Reconnected silently — retrying episode once.")
+                            continue
+                        print(f"[TG] Disconnected ({exc}) — releasing silently without retry penalty.")
+                        reporter.cancel()
+                        notify_queue_next(
+                            "failed",
+                            error_msg="Telegram disconnected — released silently",
+                            release_no_penalty=True,
+                            delete_status_msg=True,
+                        )
+                        return
+                    raise
     except Exception as exc:
         err_str = str(exc)[:200]
         permanent = is_permanent_error(err_str)
         if permanent:
             reporter.update(f"❌ Permanent error (skipping): {err_str}", force=True)
         else:
-            reporter.update(f"🧊 Hit error — cooling down {COOLDOWN_SEC}s then retrying SAME episode: {err_str}", force=True)
+            reporter.update(f"🧊 Error — waiting {COOLDOWN_SEC}s then retrying: {err_str}", force=True)
             reporter.flush()
             await asyncio.sleep(COOLDOWN_SEC)
         notify_queue_next("failed", error_msg=err_str, permanent=permanent)
         raise
-    else:
-        notify_queue_next("done")
     finally:
         reporter.close()
 
