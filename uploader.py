@@ -3,11 +3,11 @@ import re
 import json
 import time
 import random
-import string
+import hashlib
 import asyncio
 import threading
 import subprocess
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin, quote
 import requests
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -43,23 +43,26 @@ STORAGE_CHANNEL_ID = int(os.environ.get("STORAGE_CHANNEL_ID", "-1005854648037"))
 BRIDGE_DOMAIN = "https://filmmaya.online"
 CALLBACK_MARKER = "/tmp/callback_sent"
 
-# Fresh neutral arc-bin- vaults for new uploads
-NEW_VAULT_PREFIX = "arc-bin-"
-MAX_GB_PER_ITEM = 100
+# Clean, deterministic bucket naming (one bucket reused across all retries for an episode)
+NEW_VAULT_PREFIX = "nm-"
 
 # Video compatibility & size policy
 MAX_UNTOUCHED_MP4_MB = 500      # <= 500 MB + MP4 + H.264/yuv420p + stereo AAC -> direct upload
 TARGET_MIN_COMPRESSED_MB = 280
 TARGET_MAX_COMPRESSED_MB = 460
 
-# Speed, retry & safety limits (NO fake speed-cutoff cancels — let every healthy upload finish!)
+# Speed, calm 503 backoff & safety limits
 TELEGRAM_DL_CONCURRENCY = 8     # Fast pipelined 512 KB chunk requests
 COOLDOWN_SEC = 20
-MAX_RETRY_WAIT_SEC = 60
-MAX_UPLOAD_TRIES = 6            # Real errors only (HTTP 503/429/network drop)
+BUSY_COOLDOWN_SEC = 180         # Hold 3m before releasing a 503-failed item back to queue
+INITIAL_STAGGER_MIN_SEC = 4
+INITIAL_STAGGER_MAX_SEC = 12
+MAX_RETRY_WAIT_SEC = 240
+MAX_UPLOAD_TRIES = 4            # Spaced exponential retries: ~30s -> ~60s -> ~120s + jitter
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 UPLOAD_SOCKET_TIMEOUT_SEC = 180
-MAX_JOB_RUNTIME_SEC = 23 * 60   # Exit cleanly before GitHub Actions' 28-minute timeout
+MAX_JOB_RUNTIME_SEC = 21 * 60   # Leave headroom for final busy cooldown before GitHub's 28m cap
+HARD_CAP_WITH_COOLDOWN_SEC = 24 * 60
 PROGRESS_INTERVAL_SEC = 4.0
 
 ETHIOPIC_CONSONANTS = {
@@ -76,9 +79,15 @@ GLOTTAL_VOWELS = ["a", "u", "i", "a", "e", "e", "o", "wa"]
 
 
 class ArchiveRetryError(Exception):
-    def __init__(self, msg, retry_after=0):
+    def __init__(self, msg, retry_after=0, retryable=True):
         super().__init__(msg)
         self.retry_after = int(retry_after or 0)
+        self.retryable = bool(retryable)
+
+
+def is_busy_error(err_text):
+    low = (err_text or "").lower()
+    return any(k in low for k in ("busy", "http 503", "http 429", "slowdown", "slow down"))
 
 
 def is_disconnect_error(exc):
@@ -94,6 +103,11 @@ def is_disconnect_error(exc):
             "connection closed",
         )
     )
+
+
+def ia_uri(text):
+    """URI-encode metadata values so UTF-8/Amharic titles stay valid ASCII HTTP headers."""
+    return f"uri({quote(str(text), safe='')})"
 
 
 class LiveTelegramProgress:
@@ -323,6 +337,52 @@ def build_remote_name(display_title):
     return f"{file_series}_Ep{ep_num}.mp4" if ep_num else f"{file_series}.mp4"
 
 
+def make_clean_bucket_id(remote_name, bot_peer="", message_id=0):
+    """Build one readable, stable IA identifier (5-80 chars, lowercase) reused on every retry."""
+    stem = os.path.splitext(os.path.basename(remote_name or "episode.mp4"))[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", stem.lower()).strip("-")
+    slug = slug[:40].strip("-") or "media-episode"
+    msg_int = int(message_id or 0)
+    seed = f"{str(bot_peer).strip()}:{msg_int}:{slug}".encode("utf-8")
+    tag = hashlib.sha1(seed).hexdigest()[:6]
+    msg_part = f"-m{msg_int}" if msg_int > 0 else ""
+    ident = f"{NEW_VAULT_PREFIX}{slug}{msg_part}-{tag}"
+    ident = re.sub(r"-{2,}", "-", ident).strip("-")
+    return ident[:80].strip("-")
+
+
+def wait_for_ia_capacity(item_id, reporter, deadline_ts):
+    """Check Archive.org's over_limit flag before sending a large PUT."""
+    url = "https://s3.us.archive.org/"
+    for check_num in range(4):
+        if time.time() >= deadline_ts:
+            raise RuntimeError("Reached 21m safety limit — returning to queue")
+        try:
+            with requests.get(
+                url,
+                params={"check_limit": "1", "accesskey": IA_ACCESS_KEY, "bucket": item_id},
+                timeout=15,
+            ) as r:
+                over_limit = False
+                if r.status_code in (429, 503):
+                    over_limit = True
+                elif r.ok:
+                    data = r.json()
+                    over_limit = int(data.get("over_limit") or 0) == 1
+                if not over_limit:
+                    return
+                wait_s = int(min(30 + (check_num * 15) + random.uniform(3, 12), 90))
+                if (time.time() + wait_s + 90) >= deadline_ts:
+                    return
+                print(f"[IA] over_limit=1 for {item_id}; cooling {wait_s}s ({check_num + 1}/4)")
+                if reporter:
+                    reporter.update(f"🧊 Archive.org busy (over_limit) — waiting {wait_s}s...", force=True)
+                time.sleep(wait_s)
+        except Exception:
+            # Never fail an upload solely because the check_limit endpoint blipped
+            return
+
+
 def mp4_has_faststart(filepath):
     try:
         file_size = os.path.getsize(filepath)
@@ -543,26 +603,28 @@ def prepare_web_mp4(input_path, output_path, orig_filename="", mime_type="", rep
     return output_path, f"encode({reason})"
 
 
-def new_fresh_bucket_id():
-    suffix = "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(8))
-    return f"{NEW_VAULT_PREFIX}{random.randint(13, 999)}-{suffix}"
-
-
-def _put_to_archive(filepath, item_id, remote_name, reporter, try_num):
-    url = f"https://s3.us.archive.org/{item_id}/{remote_name}"
+def _put_to_archive(filepath, item_id, remote_name, display_title, reporter, try_num):
     file_size = os.path.getsize(filepath)
+    if file_size <= 0:
+        raise ArchiveRetryError("Upload file is empty (0 bytes)", retryable=False)
+
+    title_text = (display_title or "").strip() or os.path.splitext(remote_name)[0].replace("_", " ")
+    desc_text = f"Archived video file {remote_name} ({file_size / (1024 * 1024):.1f} MB)."
+    url = f"https://s3.us.archive.org/{item_id}/{remote_name}"
     headers = {
         "Authorization": f"LOW {IA_ACCESS_KEY}:{IA_SECRET_KEY}",
-        "User-Agent": "ArchiveUploader/4.0",
+        "User-Agent": "ArchiveUploader/5.0",
         "Content-Type": "video/mp4",
         "Content-Length": str(file_size),
         "Connection": "close",
         "x-archive-auto-make-bucket": "1",
         "x-archive-queue-derive": "0",
-        "x-archive-size-hint": str(MAX_GB_PER_ITEM * (1024 ** 3)),
+        "x-archive-size-hint": str(file_size),
         "x-archive-meta-mediatype": "movies",
         "x-archive-meta-collection": "opensource_movies",
-        "x-archive-meta-title": item_id,
+        "x-archive-meta-title": ia_uri(title_text),
+        "x-archive-meta-description": ia_uri(desc_text),
+        "x-archive-meta-subject": ia_uri("video-archive;episodes"),
     }
     active_node = "s3.us.archive.org"
     try_label = f" (retry #{try_num})" if try_num > 1 else ""
@@ -589,13 +651,16 @@ def _put_to_archive(filepath, item_id, remote_name, reporter, try_num):
                 timeout=(20, UPLOAD_SOCKET_TIMEOUT_SEC),
             )
             if resp.status_code in (301, 302, 307, 308) and "Location" in resp.headers:
-                url = resp.headers["Location"]
-                host = urlparse(url).hostname or ""
-                if host:
+                next_url = urljoin(url, resp.headers["Location"])
+                parsed = urlparse(next_url)
+                host = (parsed.hostname or "").lower()
+                if parsed.scheme == "https" and (host == "archive.org" or host.endswith(".archive.org")):
+                    url = next_url
                     active_node = host.split(".")[0]
-                resp.close()
-                resp = None
-                continue
+                    resp.close()
+                    resp = None
+                    continue
+                break
             break
 
         if resp is not None and resp.status_code in (200, 201):
@@ -606,13 +671,29 @@ def _put_to_archive(filepath, item_id, remote_name, reporter, try_num):
         code = resp.status_code if resp is not None else 0
         raw_retry = resp.headers.get("Retry-After", "") if resp is not None else ""
         retry_after = int(raw_retry) if raw_retry.isdigit() else 0
-        body = (resp.text or "")[:160] if resp is not None else "No response"
-        short_reason = "busy" if code in (429, 503) or "slowdown" in body.lower() or "slow down" in body.lower() else f"HTTP {code}"
-        raise ArchiveRetryError(f"{short_reason} (HTTP {code})", retry_after=retry_after)
+        body = (resp.text or "")[:200] if resp is not None else "No response"
+        clean_body = re.sub(r"\s+", " ", body).strip()[:120]
+        print(f"[IA] PUT {item_id}/{remote_name} -> HTTP {code}: {clean_body}")
+
+        body_low = body.lower()
+        is_slowdown = code in (429, 503) or "slowdown" in body_low or "slow down" in body_low
+        if is_slowdown:
+            short_reason = "busy"
+            retryable = True
+        elif code in (500, 502, 504, 0):
+            short_reason = f"HTTP {code}"
+            retryable = True
+        elif code in (400, 401, 403):
+            short_reason = f"rejected (HTTP {code})"
+            retryable = False
+        else:
+            short_reason = f"HTTP {code}"
+            retryable = code >= 500
+        raise ArchiveRetryError(f"{short_reason} (HTTP {code})", retry_after=retry_after, retryable=retryable)
     except ArchiveRetryError:
         raise
     except requests.RequestException as e:
-        raise ArchiveRetryError(f"Network blip ({str(e)[:60]})")
+        raise ArchiveRetryError(f"Network blip ({str(e)[:60]})", retryable=True)
     finally:
         if resp is not None:
             resp.close()
@@ -620,24 +701,44 @@ def _put_to_archive(filepath, item_id, remote_name, reporter, try_num):
         session.close()
 
 
-def upload_to_archive_direct(filepath, remote_name, reporter=None, job_start_time=None):
+def upload_to_archive_direct(
+    filepath,
+    remote_name,
+    display_title="",
+    bot_peer="",
+    message_id=0,
+    reporter=None,
+    job_start_time=None,
+):
     start_ts = job_start_time or time.time()
+    deadline_ts = start_ts + MAX_JOB_RUNTIME_SEC
+    item_id = make_clean_bucket_id(remote_name, bot_peer=bot_peer, message_id=message_id)
     last_err = "Archive.org upload failed"
 
-    for try_num in range(1, MAX_UPLOAD_TRIES + 1):
-        if (time.time() - start_ts) >= MAX_JOB_RUNTIME_SEC:
-            raise RuntimeError("Reached 23m safety limit — returning to queue")
+    # Small random stagger so parallel workers don't open new buckets on the same second
+    stagger = random.uniform(INITIAL_STAGGER_MIN_SEC, INITIAL_STAGGER_MAX_SEC)
+    if (time.time() + stagger + 60) < deadline_ts:
+        time.sleep(stagger)
 
-        item_id = new_fresh_bucket_id()
+    for try_num in range(1, MAX_UPLOAD_TRIES + 1):
+        if time.time() >= deadline_ts:
+            raise RuntimeError("Reached 21m safety limit — returning to queue")
+
+        wait_for_ia_capacity(item_id, reporter, deadline_ts)
         try:
-            avg_speed, node = _put_to_archive(filepath, item_id, remote_name, reporter, try_num)
+            avg_speed, node = _put_to_archive(filepath, item_id, remote_name, display_title, reporter, try_num)
             return f"{BRIDGE_DOMAIN}/ia/{item_id}/{remote_name}", avg_speed, node, try_num
         except ArchiveRetryError as e:
             last_err = str(e)
-            print(f"[UP] {remote_name} try #{try_num}/{MAX_UPLOAD_TRIES} failed: {last_err}")
+            print(f"[UP] {remote_name} -> {item_id} try #{try_num}/{MAX_UPLOAD_TRIES} failed: {last_err}")
+            if not e.retryable:
+                raise RuntimeError(f"Archive.org rejected upload: {last_err}")
             if try_num < MAX_UPLOAD_TRIES:
-                backoff = min(COOLDOWN_SEC + (try_num - 1) * 10, MAX_RETRY_WAIT_SEC)
-                wait_s = min(max(e.retry_after, backoff), MAX_RETRY_WAIT_SEC)
+                base = min(30 * (2 ** (try_num - 1)), MAX_RETRY_WAIT_SEC)
+                jitter = random.uniform(5, 20)
+                wait_s = int(min(max(e.retry_after, base + jitter), MAX_RETRY_WAIT_SEC))
+                if (time.time() + wait_s + 90) >= deadline_ts:
+                    raise RuntimeError(f"Reached 21m safety limit after {try_num} tries: {last_err}")
                 if reporter:
                     reporter.update(f"🧊 Archive.org {last_err} — waiting {wait_s}s then retrying...", force=True)
                 time.sleep(wait_s)
@@ -760,7 +861,7 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
                 net_tries = 0
                 while not stop_event.is_set():
                     if (time.time() - start_ts) >= MAX_JOB_RUNTIME_SEC:
-                        state["err"] = RuntimeError("Reached 23m safety limit during download")
+                        state["err"] = RuntimeError("Reached 21m safety limit during download")
                         stop_event.set()
                         return
                     if not client.is_connected():
@@ -840,7 +941,7 @@ async def fast_download_document(client, source_entity, msg, dest_path, reporter
 
 async def main():
     t0 = time.time()
-    print(f"Starting GitHub uploader (cryptg={'ON' if CRYPTG_OK else 'OFF'}, dl_workers={TELEGRAM_DL_CONCURRENCY}, no_speed_cutoffs=ON)")
+    print(f"Starting GitHub uploader (safe mode, cryptg={'ON' if CRYPTG_OK else 'OFF'}, dl_workers={TELEGRAM_DL_CONCURRENCY})")
     clean_header = re.sub(r"\.mp4$", "", RAW_TITLE, flags=re.I).strip() or f"Episode {MESSAGE_ID}"
     reporter = LiveTelegramProgress(clean_header)
 
@@ -979,7 +1080,13 @@ async def main():
                     t_up = time.time()
                     reporter.update("☁️ Uploading to Archive.org...", force=True)
                     stream_url, avg_upload_mbps, best_node, up_tries = upload_to_archive_direct(
-                        upload_path, remote_name, reporter, job_start_time=t0
+                        upload_path,
+                        remote_name,
+                        display_title=clean_label,
+                        bot_peer=BOT_PEER,
+                        message_id=MESSAGE_ID,
+                        reporter=reporter,
+                        job_start_time=t0,
                     )
                     up_sec = max(time.time() - t_up, 0.1)
 
@@ -1038,6 +1145,12 @@ async def main():
         permanent = is_permanent_error(err_str)
         if permanent:
             reporter.update(f"❌ Permanent error (skipping): {err_str}", force=True)
+        elif is_busy_error(err_str):
+            rem = int(HARD_CAP_WITH_COOLDOWN_SEC - (time.time() - t0))
+            wait_s = max(COOLDOWN_SEC, min(BUSY_COOLDOWN_SEC, rem))
+            reporter.update(f"🧊 Archive.org busy — cooling {wait_s}s then retrying: {err_str}", force=True)
+            reporter.flush()
+            await asyncio.sleep(wait_s)
         else:
             reporter.update(f"🧊 Error — waiting {COOLDOWN_SEC}s then retrying: {err_str}", force=True)
             reporter.flush()
